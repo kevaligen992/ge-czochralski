@@ -1,0 +1,2 @@
+# Zero third-party dependencies — Python 3.11 standard library only.
+# Verified with: sqlite3, http.server, dataclasses, decimal, hashlib, unittest, tracemalloc.
