@@ -93,13 +93,16 @@ def run_demo(db_path: str = ":memory:") -> dict[str, Any]:
         ledger.close()
 
 
-def run_bench(items: int = 1000, batch_size: int = 32) -> dict[str, Any]:
+def run_bench(items: int = 1000, batch_size: int = 32, inject_extremes: bool = False) -> dict[str, Any]:
     """Run O(N) streaming throughput, P95 latency, and tracemalloc memory benchmark."""
     ledger = IngotLedgerService(":memory:")
     try:
         audit = PullerAuditService(ledger=ledger)
-        report = audit.run_scaling_benchmark(items=items, batch_size=batch_size)
-        return {"mode": "bench", **report.to_dict()}
+        if inject_extremes:
+            report = audit.run_extreme_value_benchmark(items=items, batch_size=batch_size)
+        else:
+            report = audit.run_scaling_benchmark(items=items, batch_size=batch_size)
+        return {"mode": "bench-extreme" if inject_extremes else "bench", **report.to_dict()}
     finally:
         ledger.close()
 
@@ -212,6 +215,11 @@ def build_parser() -> argparse.ArgumentParser:
     bench_p = sub.add_parser("bench", help="Run O(N) latency and memory benchmark")
     bench_p.add_argument("--items", type=int, default=1000)
     bench_p.add_argument("--batch-size", type=int, default=32)
+    bench_p.add_argument(
+        "--inject-extremes",
+        action="store_true",
+        help="Mix extreme bad magnitudes (e.g. 1e20 ppm) into the benchmark stream",
+    )
     sub.add_parser("fault-replay", help="Replay 5-mode equivalence and version rollback guard")
     serve_p = sub.add_parser("serve", help="Start stdlib ThreadingHTTPServer")
     serve_p.add_argument("--host", default="0.0.0.0")
@@ -226,7 +234,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(run_demo(), ensure_ascii=False, indent=2))
         return 0
     if args.command == "bench":
-        print(json.dumps(run_bench(items=args.items, batch_size=args.batch_size), ensure_ascii=False, indent=2))
+        print(json.dumps(
+            run_bench(items=args.items, batch_size=args.batch_size, inject_extremes=args.inject_extremes),
+            ensure_ascii=False, indent=2,
+        ))
         return 0
     if args.command == "fault-replay":
         print(json.dumps(run_fault_replay(), ensure_ascii=False, indent=2))

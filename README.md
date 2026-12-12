@@ -18,6 +18,7 @@ pytest -q
 ```bash
 PYTHONPATH=src python3 -m ge_czochralski.cli demo
 PYTHONPATH=src python3 -m ge_czochralski.cli bench --items 1000 --batch-size 32
+PYTHONPATH=src python3 -m ge_czochralski.cli bench --items 1000 --batch-size 32 --inject-extremes
 PYTHONPATH=src python3 -m ge_czochralski.cli fault-replay
 ```
 
@@ -31,13 +32,13 @@ PYTHONPATH=src python3 -m ge_czochralski.cli serve --host 127.0.0.1 --port 18600
 
 源码位于 `src/ge_czochralski/`，七个业务子包按照严格无环依赖组织，且跨包访问仅通过公开契约（`contracts.py`）与服务门面（`service.py`）进行：
 
-- `ingot_ledger`：SQLite WAL 晶锭检查点账本、缩放与裁剪规则版本管理、批次幂等去重、乐观锁版本校验以及隔离/撤回记录表。
+- `ingot_ledger`：SQLite WAL 晶锭检查点账本、缩放与裁剪规则版本管理、批次幂等去重、原始偏差判定缓存、乐观锁版本校验以及隔离/撤回/漂移门限状态记录表。
 - `puller_intake`：多炉次测点按严格左闭右开拉晶时间窗 `[start, end)` 归属、分片微批切分与定长空槽填充掩码构造。
 - `dopant_norm`：氧炭夹杂浓度与热场梯度跨批特征缩放、传感哨兵值与空槽零贡献屏蔽、零方差保护及对数域稳定比率计算。
-- `crucible_reduce`：基于规范化晶锭测点键排序的精确十进制分块归约器，保证逐条、微批、合批、乱序与填充多分片五种形态下的统计量完全一致。
+- `crucible_reduce`：基于规范化晶锭测点键排序的精确十进制分块归约器（含溢出饱和 `safe_quantize` 兜底），保证逐条、微批、合批、乱序与填充多分片五种形态下的统计量完全一致。
 - `thermal_accum`：拉晶梯度步进累积、热场权重裁剪、衰减系数按规则版本调度以及检查点乐观锁落库。
-- `inclusion_guard`：跨批氧炭浓度偏差门限裁决、离群炉片降权隔离、迟到分片补偿撤回以及版本回滚后的脏批次拦截。
-- `puller_audit`：批前后氧炭浓度一致性对账摘要、五态等价性对拍器与线性复杂度吞吐/内存基准。
+- `inclusion_guard`：跨批氧炭浓度偏差门限裁决、连续同向工艺偏移确认与自适应锚点、离群炉片降权隔离、同批重试原判定幂等回放、迟到分片补偿撤回以及版本回滚后的脏批次拦截（临界区串行化，并发上报与配方回滚不串版）。
+- `puller_audit`：批前后氧炭浓度一致性对账摘要、乱序分批与整炉入账等价校验、五态等价性对拍器与线性复杂度吞吐/内存基准（含极值坏数基准）。
 
 详细设计文档见 [docs/DESIGN.md](docs/DESIGN.md)，接口与数据契约见 [docs/SPEC.md](docs/SPEC.md)。
 

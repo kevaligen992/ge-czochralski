@@ -88,6 +88,26 @@ class TestPullerAudit(unittest.TestCase):
         self.assertEqual(rec.checkpoint_valid_samples, 0)
         self.assertEqual(rec.reference_valid_samples, 5)
 
+    def test_out_of_order_batch_commits_match_whole_furnace_ledger(self) -> None:
+        """Reversed-arrival disjoint batches must accumulate to the same checkpoint."""
+        samples = self.audit.generate_synthetic_puller_run(
+            "GE26-OOO", count=28, start_epoch=1000.0, step_sec=2.0, seed=808
+        )
+        result = self.audit.verify_out_of_order_batch_equivalence(
+            ingot_id="GE26-OOO",
+            samples=samples,
+            window_start=1000.0,
+            window_end=1200.0,
+            microbatch_size=6,
+        )
+        self.assertTrue(result["equivalent"])
+        self.assertEqual(result["in_order"]["valid_samples"], result["reversed_order"]["valid_samples"])
+        self.assertEqual(result["in_order"]["oxygen_sum_dec"], result["reversed_order"]["oxygen_sum_dec"])
+        self.assertEqual(result["in_order"]["carbon_sum_dec"], result["reversed_order"]["carbon_sum_dec"])
+        self.assertEqual(result["in_order"]["oxygen_mean_ppm"], result["reversed_order"]["oxygen_mean_ppm"])
+        # Both paths processed every sample exactly once.
+        self.assertEqual(result["in_order"]["valid_samples"], 28)
+
 
 if __name__ == "__main__":
     unittest.main()

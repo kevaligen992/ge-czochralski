@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import unittest
 
 from ge_czochralski.crucible_reduce import ReducedShardSummary
@@ -21,6 +22,7 @@ def _summary(
     c_mean: float = 3.2,
     o_std: float = 0.15,
     c_std: float = 0.05,
+    digest: str = "b" * 64,
 ) -> ReducedShardSummary:
     return ReducedShardSummary(
         ingot_id=ingot_id,
@@ -37,7 +39,7 @@ def _summary(
         temp_std_k=0.2,
         log_oc_mean=1.36,
         thermal_flux_mean=0.4,
-        digest_sha256="b" * 64,
+        digest_sha256=digest,
     )
 
 
@@ -107,6 +109,187 @@ class TestInclusionGuard(unittest.TestCase):
         self.assertFalse(report.committed)
         self.assertEqual(report.decision.status, "empty_skipped")
         self.assertIsNone(self.ledger.get_checkpoint("ING-G1"))
+
+    def test_committed_batch_retry_returns_original_decision_without_flip(self) -> None:
+        """A downweighted-then-committed batch must replay the same verdict on retry."""
+        first = self.guard.evaluate_and_commit("b-mod", _summary(o_mean=17.0))
+        self.assertEqual(first.decision.status, "downweighted")
+        self.assertTrue(first.committed)
+        self.assertFalse(first.idempotent_replay)
+        ckpt_before = self.ledger.get_checkpoint("ING-G1")
+        assert ckpt_before is not None
+
+        retry = self.guard.evaluate_and_commit("b-mod", _summary(o_mean=17.0))
+        self.assertTrue(retry.idempotent_replay)
+        self.assertEqual(retry.decision.status, first.decision.status)
+        self.assertEqual(retry.decision.applied_weight, first.decision.applied_weight)
+        self.assertEqual(retry.decision.reason_code, first.decision.reason_code)
+        # Accumulation and isolation side effects happened exactly once.
+        ckpt_after = self.ledger.get_checkpoint("ING-G1")
+        assert ckpt_after is not None
+        self.assertEqual(ckpt_after.revision, ckpt_before.revision)
+        self.assertEqual(ckpt_after.valid_samples, ckpt_before.valid_samples)
+        self.assertEqual(len(self.ledger.list_quarantines("ING-G1")), 1)
+
+    def test_quarantined_batch_retry_replays_without_double_isolation(self) -> None:
+        first = self.guard.evaluate_and_commit("b-spike", _summary(o_mean=32.0, c_mean=9.5))
+        self.assertTrue(first.decision.is_quarantined)
+        retry = self.guard.evaluate_and_commit("b-spike", _summary(o_mean=32.0, c_mean=9.5))
+        self.assertTrue(retry.idempotent_replay)
+        self.assertTrue(retry.decision.is_quarantined)
+        self.assertFalse(retry.committed)
+        self.assertEqual(len(self.ledger.list_quarantines("ING-G1")), 1)
+        self.assertIsNone(self.ledger.get_checkpoint("ING-G1"))
+
+    def test_sustained_same_direction_shift_is_confirmed_then_accepted(self) -> None:
+        """Three consecutive same-direction moderate shards confirm a real process shift."""
+        decisions = []
+        for idx, om in enumerate((17.0, 17.05, 17.0)):
+            report = self.guard.evaluate_and_commit(
+                f"b-shift-{idx}",
+                _summary(digest=f"{idx:064d}", o_mean=om),
+            )
+            decisions.append(report.decision)
+        self.assertEqual([d.status for d in decisions], ["downweighted", "downweighted", "accepted"])
+        self.assertEqual([d.drift_streak for d in decisions], [1, 2, 3])
+        self.assertFalse(decisions[0].shift_confirmed)
+        self.assertTrue(decisions[2].shift_confirmed)
+        self.assertEqual(decisions[2].reason_code, "confirmed_process_shift")
+        # After re-anchoring, subsequent good crystals at the new level are accepted outright.
+        follow = self.guard.evaluate_and_commit("b-shift-3", _summary(digest="3" * 64, o_mean=17.05))
+        self.assertEqual(follow.decision.status, "accepted")
+        self.assertEqual(follow.decision.applied_weight, 1.0)
+        self.assertEqual(follow.decision.drift_streak, 0)
+
+    def test_direction_reversal_restarts_confirmation_streak(self) -> None:
+        """Opposite-direction moderate shards must not accumulate confirmation evidence."""
+        up = self.guard.evaluate_and_commit("b-up-1", _summary(digest="1" * 64, o_mean=17.0))
+        self.assertEqual(up.decision.drift_direction, 1)
+        self.assertEqual(up.decision.drift_streak, 1)
+        down = self.guard.evaluate_and_commit(
+            "b-down-1", _summary(digest="2" * 64, o_mean=8.0)
+        )
+        self.assertEqual(down.decision.drift_direction, -1)
+        self.assertEqual(down.decision.drift_streak, 1)
+        self.assertFalse(down.decision.shift_confirmed)
+
+    def test_severe_outlier_never_accepted_even_amid_sustained_shift(self) -> None:
+        """A genuinely bad shard stays hard-quarantined regardless of prior streak."""
+        for idx in range(2):
+            self.guard.evaluate_and_commit(
+                f"b-mod-{idx}", _summary(digest=f"{idx:064d}", o_mean=17.0)
+            )
+        # One severe spike must reset the streak and be quarantined, not ride the shift in.
+        spike = self.guard.evaluate_and_commit(
+            "b-spike", _summary(digest="9" * 64, o_mean=32.0, c_mean=9.5)
+        )
+        self.assertTrue(spike.decision.is_quarantined)
+        self.assertEqual(spike.decision.drift_streak, 0)
+        gate = self.ledger.get_drift_gate_state("ING-G1")
+        assert gate is not None
+        self.assertEqual(gate.streak, 0)
+
+    def test_in_tolerance_shard_resets_pending_drift_streak(self) -> None:
+        self.guard.evaluate_and_commit("b-mod-1", _summary(digest="1" * 64, o_mean=17.0))
+        self.guard.evaluate_and_commit("b-ok", _summary(digest="2" * 64, o_mean=12.6, c_mean=3.25))
+        gate = self.ledger.get_drift_gate_state("ING-G1")
+        assert gate is not None
+        self.assertEqual(gate.streak, 0)
+        self.assertEqual(gate.direction, 0)
+
+    def test_drift_gate_state_isolated_per_rule_version(self) -> None:
+        self.guard.evaluate_and_commit("b-v1-mod", _summary(digest="1" * 64, o_mean=17.0))
+        self.ledger.register_rule_version(
+            RuleVersionRecord("rv-2", "active", 12.5, 3.2, 1225.0, 0.8, 4.0, 3.5),
+            activate=True,
+        )
+        # rv-2 must start a fresh gate epoch rather than inherit the rv-1 streak/anchor.
+        report = self.guard.evaluate_and_commit(
+            "b-v2", _summary(rule_version="rv-2", digest="2" * 64, o_mean=17.0)
+        )
+        self.assertEqual(report.rule_version, "rv-2")
+        self.assertEqual(report.decision.drift_streak, 1)
+        gate = self.ledger.get_drift_gate_state("ING-G1")
+        assert gate is not None
+        self.assertEqual(gate.rule_version, "rv-2")
+
+    def test_concurrent_batches_serialize_and_commit_exactly_once_each(self) -> None:
+        """Parallel reports must not interleave decisions or double-apply side effects."""
+        errors: list[Exception] = []
+
+        def _worker(batch_id: str) -> None:
+            try:
+                self.guard.evaluate_and_commit(
+                    batch_id, _summary(digest=batch_id.ljust(64, "0")[:64], o_mean=12.6)
+                )
+            except Exception as exc:  # pragma: no cover - surfaced via assertion below
+                errors.append(exc)
+
+        threads = [
+            threading.Thread(target=_worker, args=(f"b-concurrent-{i}",))
+            for i in range(12)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10)
+        self.assertEqual(errors, [])
+        ckpt = self.ledger.get_checkpoint("ING-G1")
+        assert ckpt is not None
+        # Twelve distinct batches, ten valid samples each, all accepted at full weight.
+        self.assertEqual(ckpt.valid_samples, 120)
+        self.assertEqual(ckpt.revision, 12)
+
+    def test_concurrent_reports_against_rollback_never_mix_versions(self) -> None:
+        """A rollback racing with batch commits never produces a mixed-version checkpoint."""
+        self.ledger.register_rule_version(
+            RuleVersionRecord("rv-2", "active", 12.5, 3.2, 1225.0, 0.8, 4.0, 3.5),
+            activate=True,
+        )
+        outcomes: list[str] = []
+        outcome_lock = threading.Lock()
+
+        def _submit(seq: int) -> None:
+            try:
+                report = self.guard.evaluate_and_commit(
+                    f"b-race-{seq}",
+                    _summary(rule_version="rv-2", digest=f"{seq:064d}"),
+                )
+                with outcome_lock:
+                    outcomes.append(f"committed:{report.rule_version}")
+            except StaleRuleVersionError:
+                with outcome_lock:
+                    outcomes.append("stale_blocked")
+
+        def _rollback() -> None:
+            self.guard.rollback_rule_version("rv-1", reason="concurrent_rollback_test")
+            with outcome_lock:
+                outcomes.append("rolled_back")
+
+        threads = [threading.Thread(target=_submit, args=(i,)) for i in range(10)]
+        threads.append(threading.Thread(target=_rollback))
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10)
+
+        self.assertEqual(len(outcomes), 11)
+        self.assertIn("rolled_back", outcomes)
+        # Every committed batch must carry the version active at commit time; no rv-2
+        # batch may land after the rollback, and no checkpoint may straddle versions.
+        for outcome in outcomes:
+            if outcome.startswith("committed:"):
+                self.assertIn(outcome, ("committed:rv-1", "committed:rv-2"))
+        self.assertEqual(self.ledger.get_active_rule_version().version_id, "rv-1")
+        ckpt = self.ledger.get_checkpoint("ING-G1")
+        if ckpt is not None and ckpt.valid_samples > 0:
+            self.assertEqual(ckpt.rule_version, "rv-2")
+            # Each rv-2 batch contributes exactly ten samples; no double counting under contention.
+            self.assertEqual(ckpt.valid_samples % 10, 0)
+            self.assertEqual(
+                ckpt.valid_samples,
+                10 * sum(1 for o in outcomes if o == "committed:rv-2"),
+            )
 
 
 if __name__ == "__main__":

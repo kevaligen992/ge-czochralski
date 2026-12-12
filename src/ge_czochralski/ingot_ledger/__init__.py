@@ -2,6 +2,8 @@
 
 from .contracts import (
     BatchCommitRecord,
+    BatchDecisionRecord,
+    DriftGateState,
     IngotCheckpoint,
     LedgerError,
     OptimisticLockError,
@@ -14,6 +16,8 @@ from .service import IngotLedgerService
 
 __all__ = [
     "BatchCommitRecord",
+    "BatchDecisionRecord",
+    "DriftGateState",
     "IngotCheckpoint",
     "IngotLedgerService",
     "LedgerError",

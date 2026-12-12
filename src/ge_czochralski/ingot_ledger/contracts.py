@@ -104,3 +104,45 @@ class RetractionRecord:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+@dataclass(frozen=True)
+class DriftGateState:
+    """Per-ingot adaptive drift gate tracking consecutive same-direction excursions.
+
+    ``direction`` is +1 / -1 / 0 for the most recent oxygen/carbon excursion sign,
+    ``streak`` counts consecutive same-direction excursions, and the adaptive anchors
+    are only moved once the streak confirms a sustained process shift rather than a
+    single transient bad shard.
+    """
+
+    ingot_id: str
+    rule_version: str
+    direction: int
+    streak: int
+    oxygen_anchor: float
+    carbon_anchor: float
+    updated_batch_id: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class BatchDecisionRecord:
+    """Idempotency record of the original drift decision for a batch, returned unchanged on retry."""
+
+    batch_id: str
+    ingot_id: str
+    rule_version: str
+    status: str
+    reason_code: str
+    oxygen_z: float
+    carbon_z: float
+    combined_z: float
+    applied_weight: float
+    committed: int
+    shift_confirmed: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)

@@ -8,6 +8,8 @@ from typing import Optional
 
 from .contracts import (
     BatchCommitRecord,
+    BatchDecisionRecord,
+    DriftGateState,
     IngotCheckpoint,
     LedgerError,
     OptimisticLockError,
@@ -232,3 +234,51 @@ class IngotLedgerService:
             sql = "SELECT * FROM retracted_batches" + (" WHERE ingot_id = ?" if ingot_id else "") + " ORDER BY retraction_id"
             params = (ingot_id,) if ingot_id else ()
             return [RetractionRecord(**dict(r)) for r in self._conn.execute(sql, params).fetchall()]
+
+    def get_drift_gate_state(self, ingot_id: str) -> Optional[DriftGateState]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM drift_gate_state WHERE ingot_id = ?", (ingot_id,)
+            ).fetchone()
+            return DriftGateState(**dict(row)) if row is not None else None
+
+    def upsert_drift_gate_state(self, state: DriftGateState) -> DriftGateState:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO drift_gate_state VALUES (?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(ingot_id) DO UPDATE SET rule_version=excluded.rule_version, "
+                "direction=excluded.direction, streak=excluded.streak, "
+                "oxygen_anchor=excluded.oxygen_anchor, carbon_anchor=excluded.carbon_anchor, "
+                "updated_batch_id=excluded.updated_batch_id",
+                (
+                    state.ingot_id, state.rule_version, state.direction, state.streak,
+                    state.oxygen_anchor, state.carbon_anchor, state.updated_batch_id,
+                ),
+            )
+            saved = self.get_drift_gate_state(state.ingot_id)
+            assert saved is not None
+            return saved
+
+    def get_batch_decision(self, batch_id: str) -> Optional[BatchDecisionRecord]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM batch_decisions WHERE batch_id = ?", (batch_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            return BatchDecisionRecord(**dict(row))
+
+    def save_batch_decision(self, record: BatchDecisionRecord) -> BatchDecisionRecord:
+        """Persist the original drift decision once; retries always read it back unchanged."""
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO batch_decisions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    record.batch_id, record.ingot_id, record.rule_version, record.status,
+                    record.reason_code, record.oxygen_z, record.carbon_z, record.combined_z,
+                    record.applied_weight, record.committed, record.shift_confirmed,
+                ),
+            )
+            saved = self.get_batch_decision(record.batch_id)
+            assert saved is not None
+            return saved

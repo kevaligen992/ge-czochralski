@@ -24,6 +24,15 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
     "CREATE TABLE IF NOT EXISTS retracted_batches ("
     "retraction_id TEXT PRIMARY KEY, batch_id TEXT NOT NULL, ingot_id TEXT NOT NULL, "
     "reason TEXT NOT NULL, removed_samples INTEGER NOT NULL, resulting_revision INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS drift_gate_state ("
+    "ingot_id TEXT PRIMARY KEY, rule_version TEXT NOT NULL, direction INTEGER NOT NULL, "
+    "streak INTEGER NOT NULL, oxygen_anchor REAL NOT NULL, carbon_anchor REAL NOT NULL, "
+    "updated_batch_id TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS batch_decisions ("
+    "batch_id TEXT PRIMARY KEY, ingot_id TEXT NOT NULL, rule_version TEXT NOT NULL, "
+    "status TEXT NOT NULL, reason_code TEXT NOT NULL, oxygen_z REAL NOT NULL, carbon_z REAL NOT NULL, "
+    "combined_z REAL NOT NULL, applied_weight REAL NOT NULL, committed INTEGER NOT NULL, "
+    "shift_confirmed INTEGER NOT NULL DEFAULT 0)",
 )
 
 

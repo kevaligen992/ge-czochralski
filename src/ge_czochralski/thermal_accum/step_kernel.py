@@ -7,12 +7,12 @@ import math
 from decimal import Decimal, localcontext
 
 from ge_czochralski.crucible_reduce.contracts import ReducedShardSummary
+from ge_czochralski.crucible_reduce.decimal_fold import safe_quantize
 from ge_czochralski.ingot_ledger.contracts import IngotCheckpoint, RuleVersionRecord
 
 from .contracts import GradientStepPlan, ThermalDecaySchedule
 
 DECIMAL_PREC = 28
-QUANT_10 = Decimal("0.0000000001")
 
 
 def compute_decay_schedule(rule: RuleVersionRecord, step_index: int) -> ThermalDecaySchedule:
@@ -108,11 +108,11 @@ def merge_checkpoint_state(
             grad_delta = plan.effective_alpha * plan.clipped_gradient
 
         total_valid = base_valid + added_valid
-        total_o_sum = (base_o_sum + added_o_sum).quantize(QUANT_10)
-        total_c_sum = (base_c_sum + added_c_sum).quantize(QUANT_10)
+        total_o_sum = safe_quantize(base_o_sum + added_o_sum)
+        total_c_sum = safe_quantize(base_c_sum + added_c_sum)
         if total_valid > 0:
-            o_mean = float((total_o_sum / Decimal(total_valid)).quantize(QUANT_10))
-            c_mean = float((total_c_sum / Decimal(total_valid)).quantize(QUANT_10))
+            o_mean = float(safe_quantize(total_o_sum / Decimal(total_valid)))
+            c_mean = float(safe_quantize(total_c_sum / Decimal(total_valid)))
         else:
             o_mean = 0.0
             c_mean = 0.0

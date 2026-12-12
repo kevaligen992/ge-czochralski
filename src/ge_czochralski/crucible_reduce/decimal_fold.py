@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import hashlib
-from decimal import Decimal, localcontext
+from decimal import Decimal, InvalidOperation, localcontext
 from typing import Sequence
 
 from ge_czochralski.dopant_norm.contracts import NormalizedPoint
@@ -12,6 +12,33 @@ from .contracts import ChannelMomentState, ReducedShardSummary, ShardFoldBlock
 
 DECIMAL_PREC = 28
 QUANT_10 = Decimal("0.0000000001")
+_FRACTIONAL_DIGITS = 10
+# Largest magnitude that still keeps DECIMAL_PREC significant digits once quantized
+# to the 10-decimal quantum (the integer part may use all but the fractional digits).
+_DECIMAL_SAT_INTEGER = Decimal("9" * (DECIMAL_PREC - _FRACTIONAL_DIGITS))
+_DECIMAL_SAT_MAX = _DECIMAL_SAT_INTEGER + (Decimal("9" * _FRACTIONAL_DIGITS) / Decimal(10 ** _FRACTIONAL_DIGITS))
+_DECIMAL_SAT_MIN = -_DECIMAL_SAT_MAX
+
+
+def safe_quantize(value: Decimal, quantum: Decimal = QUANT_10) -> Decimal:
+    """Quantize without raising on overflow; out-of-precision values are saturated.
+
+    Guards the exact-decimal pipeline against extreme corrupted magnitudes that
+    exceed the 28-digit working precision (``Decimal.quantize`` would otherwise
+    raise ``InvalidOperation`` and crash the whole batch). Normal in-range values
+    are quantized unchanged, so high-baseline small-variance precision is preserved.
+    """
+    if not value.is_finite():
+        return Decimal("0").quantize(quantum)
+    try:
+        return value.quantize(quantum)
+    except InvalidOperation:
+        # The magnitude needs more than DECIMAL_PREC significant digits: saturate
+        # to the largest representable value carrying the requested quantum.
+        bound = _DECIMAL_SAT_MAX if value > 0 else _DECIMAL_SAT_MIN
+        if quantum == QUANT_10:
+            return bound
+        return bound.quantize(quantum)  # pragma: no cover - defensive generic path
 
 
 def empty_channel_state() -> ChannelMomentState:
@@ -109,18 +136,18 @@ def finalize_fold_block(block: ShardFoldBlock) -> ReducedShardSummary:
         t_m, t_s = _channel_mean_std(block.temp_k)
         loc_m, _ = _channel_mean_std(block.log_oc)
         fx_m, _ = _channel_mean_std(block.flux)
-        q = lambda val: format(val.quantize(QUANT_10), "f")
+        q = lambda val: format(safe_quantize(val), "f")
         payload = "|".join([
             block.ingot_id, block.rule_version, str(block.valid_count), block.canonical_key_xor,
             q(o_m), q(o_s), q(c_m), q(c_s), q(t_m), q(t_s), q(loc_m), q(fx_m),
         ])
         return ReducedShardSummary(
             block.ingot_id, block.rule_version, block.valid_count, block.masked_count,
-            float(o_m.quantize(QUANT_10)), float(o_s.quantize(QUANT_10)),
-            str(Decimal(block.oxygen.sum_dec).quantize(QUANT_10)),
-            float(c_m.quantize(QUANT_10)), float(c_s.quantize(QUANT_10)),
-            str(Decimal(block.carbon.sum_dec).quantize(QUANT_10)),
-            float(t_m.quantize(QUANT_10)), float(t_s.quantize(QUANT_10)),
-            float(loc_m.quantize(QUANT_10)), float(fx_m.quantize(QUANT_10)),
+            float(safe_quantize(o_m)), float(safe_quantize(o_s)),
+            str(safe_quantize(Decimal(block.oxygen.sum_dec))),
+            float(safe_quantize(c_m)), float(safe_quantize(c_s)),
+            str(safe_quantize(Decimal(block.carbon.sum_dec))),
+            float(safe_quantize(t_m)), float(safe_quantize(t_s)),
+            float(safe_quantize(loc_m)), float(safe_quantize(fx_m)),
             hashlib.sha256(payload.encode("utf-8")).hexdigest(),
         )

@@ -48,6 +48,20 @@ puller_intake ---+-> dopant_norm -> crucible_reduce -> thermal_accum -> inclusio
 - 检查点写入携带 `expected_revision`，SQLite 原子 `UPDATE ... WHERE ingot_id = ? AND revision = ?` 冲突时抛出 `OptimisticLockError`。
 - 规则版本回滚将目标版本置为唯一 `active` 状态，旧版本标记为 `rolled_back`；`dopant_norm`、`thermal_accum` 与 `inclusion_guard` 校验批次版本与当前激活版本一致后方允许推进检查点。
 
+### 3.4 偏差判定幂等回放
+`inclusion_guard` 在首次评估后把判定结果（状态、原因码、双路 z 值、组合 z、权重、是否确认工艺偏移）写入 `batch_decisions`。同 `batch_id` 的重试在评估入口即命中缓存并原样回放，`idempotent_replay=true`，不会因检查点锚点已推进而重新打分翻转结论；隔离写入与累计提交因此严格只生效一次。`InclusionGuardService` 内部以一把可重入锁串行化「评估→裁决→副作用→落库」整段临界区，使并发上报与配方回滚无法交错，杜绝判定与入账串版。
+
+### 3.5 连续同向偏移的自适应门限
+无状态门限无法区分「单片坏炉片」与「工艺真实迁移」：沿用旧锚点会把持续温和同向偏移的良晶永久降权/误拦，而过早平移锚点又会放坏炉片过关。门限因此在 `drift_gate_state` 中按晶锭维护自适应锚点与同向连续计数：
+
+1. 门限内炉片：`streak`、`direction` 清零，锚点跟随最新可接受水平。
+2. 温和越限（`drift_z_limit < combined_z <= drift_z_limit*1.35`）：先降权 0.2 并累计同向计数，方向反转则重新计 1；连续 3 片同向才确认工艺偏移，锚点平移至新工况并全权接收。
+3. 严重越限（`combined_z > drift_z_limit*1.35`）：无视连续计数一律硬隔离并清零计数，保证坏炉片永远无法借工艺偏移混入。
+4. 门限状态带 `rule_version`，版本切换即开启全新门限纪元，旧配方锚点不跨版本泄漏。
+
+### 3.6 极值坏数的精度兜底
+归一化层只掩码非有限、负值与传感哨兵；对有限但物理上荒谬的超大读数（如 `1e20 ppm`）交由 `crucible_reduce.safe_quantize` 处理：常规在量程内的值按 10 位小数量子原样量化以保留高基准微小方差，仅当 28 位工作精度确实放不下时饱和到最大可表示值，避免 `Decimal.quantize` 抛出 `InvalidOperation` 使整批崩溃。`run_extreme_value_benchmark` 混入极值坏数复测，吞吐与 `tracemalloc` 峰值内存与无极值基准持平（线性度比率不退化）。
+
 ## 4. 后续演进规划（Phase-2 扩展位）
 
 当前实现聚焦单机高可靠确定性对齐引擎，后续可在不破坏现有契约的前提下平滑扩展：

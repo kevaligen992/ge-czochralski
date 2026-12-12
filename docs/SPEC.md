@@ -53,12 +53,22 @@
 3. `committed_batches`：按 `batch_id` 保证批次提交幂等性，保存归约摘要与撤回标记。
 4. `quarantined_shards`：记录触发偏差门限而被降权隔离的离群炉片与原因码。
 5. `retracted_batches`：记录迟到分片补偿撤回流水及扣减前后校验值。
+6. `drift_gate_state`：按 `ingot_id` 持久化偏差门限的自适应锚点、当前同向连续计数（`streak`）与方向（`direction`），规则版本切换时开启全新门限纪元。
+7. `batch_decisions`：按 `batch_id` 持久化每批的**原始偏差判定**（状态、原因码、z 值、权重、是否确认工艺偏移），同批重试只读取该表回放原判定，绝不重新评估。
+
+### 2.1 偏差判定幂等与连续同向确认语义
+
+- **同批重试**：`batch_decisions` 命中即原样返回首次判定（`idempotent_replay=true`），即使检查点锚点已移动也不会翻转结论；隔离记录与累计副作用严格只生效一次。
+- **连续同向确认**：单片温和越限先降权（`downweighted`，权重 0.2）并累计同向 `streak`；当连续 `SHIFT_CONFIRM_STREAK=3` 个同向温和炉片出现时，判定为真实工艺偏移（`accepted` + `confirmed_process_shift`），自适应锚点平移到新工况，后续良晶全权接收。
+- **坏炉片不被工艺偏移掩盖**：超过硬门限（`drift_z_limit * 1.35`）的严重离群片无论连续计数如何一律硬隔离（`quarantined`，权重 0），并把 `streak` 清零。
+- **方向反转/恢复正常**：反向越限使 `streak` 重新计 1；门限内炉片将 `streak` 与 `direction` 清零，避免过早认可偏移。
+- **极值兜底**：非有限/负值/哨兵读数在归一化层掩码；即便有限但量级超出 28 位十进制精度（如 `1e20 ppm`），`safe_quantize` 也会饱和到最大可表示值而非抛出 `InvalidOperation`，正常高基准微小方差精度不受影响。
 
 ## 3. HTTP 与 CLI 契约
 
 ### 3.1 CLI 子命令
 - `python3 -m ge_czochralski.cli demo`：运行端到端直拉炉微批对齐演示，输出结构化 JSON 诊断报告。
-- `python3 -m ge_czochralski.cli bench --items 1000 --batch-size 32`：测量吞吐（items/s）、P95 单批时延（ms）与 `tracemalloc` 峰值内存（KB）。
+- `python3 -m ge_czochralski.cli bench --items 1000 --batch-size 32`：测量吞吐（items/s）、P95 单批时延（ms）与 `tracemalloc` 峰值内存（KB）。追加 `--inject-extremes` 可在流中混入 `1e20` 量级极值坏数，验证耗时与峰值内存不超过现行基准。
 - `python3 -m ge_czochralski.cli fault-replay`：执行五态等价性对拍、离群隔离、迟到撤回及版本回滚脏批次隔离验证。
 - `python3 -m ge_czochralski.cli serve --host 0.0.0.0 --port 18600`：启动多线程 HTTP 服务。
 

@@ -20,6 +20,9 @@ class DriftDecision:
     z_limit: float
     applied_weight: float
     reason_code: str
+    shift_confirmed: bool = False
+    drift_direction: int = 0
+    drift_streak: int = 0
 
     @property
     def is_quarantined(self) -> bool:
